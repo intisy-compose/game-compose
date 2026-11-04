@@ -1,7 +1,7 @@
 services:
   # --- Playit.gg Tunnel (The Network "Boss") ---
   playit:
-    image: ghcr.io/playit-cloud/playit-agent:latest
+    image: ghcr.io/playit-cloud/playit-agent:1.0.10
     container_name: game-playit
     profiles: ["playit"]
     restart: unless-stopped
@@ -21,7 +21,7 @@ services:
 
   # --- frp Tunnel (alternative to playit; needs self-hosted frps on a VPS) ---
   frp:
-    image: snowdreamtech/frpc:latest
+    image: snowdreamtech/frpc:0.69.1
     container_name: game-frp
     profiles: ["frp"]
     restart: unless-stopped
@@ -43,7 +43,8 @@ services:
 
   # --- Hytale Server ---
   hytale:
-    image: deinfreu/hytale-server:experimental
+    # The experimental line has no versioned tags, so the digest holds it still.
+    image: deinfreu/hytale-server:experimental@sha256:2d0e1d57e7a576ac8b7c6b3c04dcb31b2824012b7a44c17f9738e42545a5fec8
     container_name: game-hytale
     profiles: ["hytale"]
     user: "0:0"
@@ -62,7 +63,7 @@ services:
 
   # --- Minecraft Server ---
   minecraft:
-    image: itzg/minecraft-server:java21-jdk
+    image: itzg/minecraft-server:2026.10.1-java21-jdk
     container_name: game-minecraft
     profiles: ["minecraft"]
     restart: unless-stopped
@@ -84,7 +85,7 @@ services:
 
   # --- Ark: Survival Evolved Server ---
   ark-ase:
-    image: hermsi/ark-server:latest
+    image: hermsi/ark-server:latest-1782111990
     container_name: game-ark-ase
     profiles: ["ark-ase"]
     restart: unless-stopped
@@ -113,7 +114,8 @@ services:
 
   # --- Ark: Survival Ascended Server ---
   ark-asa:
-    image: acekorneya/asa_server:2_1_latest
+    # The image publishes only moving tags, so the digest holds it still.
+    image: acekorneya/asa_server:2_1_latest@sha256:ac9aeea9afabfc8e3abac1903da3daf0c4dbcf00c54eb6e20ae1348dd467236f
     container_name: game-ark-asa
     profiles: ["ark-asa"]
     restart: unless-stopped
