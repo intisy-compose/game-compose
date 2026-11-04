@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Stands in for scp: appends "scp ARGUMENTS" to $FAKE_DOCKER_DIR/calls and keeps a copy of the file it
+# would send, with its permission bits, as sent-frps.toml and sent-frps.mode.
+set -uo pipefail
+state=${FAKE_DOCKER_DIR:?}
+printf 'scp %s\n' "$*" >>"$state/calls"
+source_file=${*: -2:1}
+cp "$source_file" "$state/sent-frps.toml"
+stat -c %a "$source_file" >"$state/sent-frps.mode" 2>/dev/null || stat -f %Lp "$source_file" >"$state/sent-frps.mode"
+exit 0
