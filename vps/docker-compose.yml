@@ -2,7 +2,7 @@
 # host networking so frps binds 7000 + the game ports on the public interface.
 services:
   frps:
-    image: snowdreamtech/frps:latest
+    image: snowdreamtech/frps:0.69.1
     container_name: frps
     restart: unless-stopped
     network_mode: host
