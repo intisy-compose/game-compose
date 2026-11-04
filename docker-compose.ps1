@@ -33,18 +33,18 @@ function Add-MinecraftPortReservation {
 function Remove-MinecraftPortReservation {
     netsh int ipv4 delete excludedportrange protocol=tcp startport=$minecraftPort numberofports=1 store=active | Out-Null
 }
+$usageColumnWidth = 17
 function Show-Usage {
-    Write-Host "Usage: .\docker-compose.ps1 [<game>...|down|logs|vps|console|data]"
-    Write-Host "  (no args)        create all containers (stopped) for Docker Desktop"
-    Write-Host "  <game>...        run server(s) now: $($games -join ', ')"
-    Write-Host "  down             stop and remove everything"
-    Write-Host "  logs             follow logs"
-    Write-Host "  vps              set up / verify the frp server on the VPS (TUNNEL=frp)"
-    Write-Host "  console [name]   attach to a console: $($consoles.Keys -join ', ')"
-    Write-Host "  data list        show data slots and their default (public template) source"
-    Write-Host "  data status      show each slot's checked-out commit"
-    Write-Host "  data use <slot> [owner/repo[@ref]]"
-    Write-Host "                   point a slot at a data repo (no source = public template)"
+    $commandNames = $usage.Keys | Where-Object { $_ -ne "(no args)" } | ForEach-Object { ($_ -split ' ')[0] } | Select-Object -Unique
+    Write-Host "Usage: .\docker-compose.ps1 [$($commandNames -join '|')]"
+    foreach ($command in $usage.Keys) {
+        if ($command.Length -lt $usageColumnWidth) {
+            Write-Host ("  {0}{1}" -f $command.PadRight($usageColumnWidth), $usage[$command])
+        } else {
+            Write-Host "  $command"
+            Write-Host ("  {0}{1}" -f "".PadRight($usageColumnWidth), $usage[$command])
+        }
+    }
     Write-Host "Data slots: $($dataSlots.Keys -join ', ')"
 }
 
@@ -52,6 +52,18 @@ $dataSlots = [ordered]@{ mc = "mc_data"; hytale = "hytale_data"; "ark-ase" = "ar
 $consoles  = [ordered]@{
     minecraft = "game-minecraft"; hytale = "game-hytale"; playit = "game-playit"
     "ark-ase" = "game-ark-ase"; "ark-asa" = "game-ark-asa"
+}
+$usage = [ordered]@{
+    "(no args)"                          = "create all containers (stopped) for Docker Desktop"
+    "<game>..."                          = "run server(s) now: $($games -join ', ')"
+    "down"                               = "stop and remove everything"
+    "logs"                               = "follow logs"
+    "vps"                                = "set up / verify the frp server on the VPS (TUNNEL=frp)"
+    "console [name]"                     = "attach to a console: $($consoles.Keys -join ', ')"
+    "data list"                          = "show data slots and their default (public template) source"
+    "data status"                        = "show each slot's checked-out commit"
+    "data use <slot> [owner/repo[@ref]]" = "point a slot at a data repo (no source = public template)"
+    "help"                               = "show this help"
 }
 
 function Resolve-DataSource([string]$Path, [string]$Source) {
