@@ -2,12 +2,13 @@
 # The Linux CLI, with the same commands and messages as docker-compose.ps1. What only Windows needs
 # lies inside the default command and `down`, not in a command of its own: the UAC re-launch, the
 # Hyper-V port reservation for Minecraft and the closing "Press Enter", none of which Linux has.
+if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 3 ]; }; then
+    echo "docker-compose.sh needs bash 4.3 or newer; this is bash $BASH_VERSION" >&2
+    exit 1
+fi
 set -euo pipefail
 # shellcheck disable=SC2034 # read by the CLI parity check, not here
 windows_only=()
-
-# The compose file has no `name:`, so a set variable would rename the project.
-unset COMPOSE_PROJECT_NAME
 
 here=$(cd "$(dirname "$0")" && pwd)
 # Git Bash on Windows: docker.exe needs a Windows path here, and must get container paths unrewritten.
@@ -68,8 +69,18 @@ trim() {
     printf '%s' "${text%"${text##*[![:space:]]}"}"
 }
 
+# is_protected_name NAME: a variable that would change how this script or its tools run, never
+# taken from config.env.
+is_protected_name() {
+    case "$1" in
+        PATH | IFS | BASH_ENV | ENV | DOCKER_HOST | LD_*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # import_config: every NAME=VALUE line of config.env into the environment, trimmed, as the ps1's
-# Import-Config does; compose reads them from there, and none of them reaches a command line.
+# Import-Config does; compose reads them from there, and none of them reaches a command line. A
+# protected or readonly name is skipped with a warning, so it can never stop `down`.
 import_config() {
     local line name
     [ -f "$config_file" ] || return 0
@@ -78,15 +89,22 @@ import_config() {
         [[ $line =~ ^[[:space:]]*# ]] && continue
         [[ $line == *=* ]] || continue
         name=$(trim "${line%%=*}")
-        [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-        export "$name=$(trim "${line#*=}")"
+        [[ $name =~ ^[A-Z_][A-Z0-9_]*$ ]] || continue
+        if is_protected_name "$name"; then
+            err "Warning: config.env sets $name, which is ignored."
+        elif ! (export "$name=x") 2>/dev/null; then
+            err "Warning: config.env sets $name, which this shell cannot change; it is ignored."
+        else
+            export "$name=$(trim "${line#*=}")"
+        fi
     done <"$config_file"
 }
 
 is_rooted_path() { [[ $1 == /* || $1 =~ ^[A-Za-z]:[\\/] ]]; }
 
-# key_mode FILE: the permission bits of FILE in octal, from GNU or BSD stat.
-key_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+# key_mode FILE: the permission bits of FILE, or of the file a symlink names, in octal, from GNU or
+# BSD stat.
+key_mode() { stat -L -c %a "$1" 2>/dev/null || stat -L -f %Lp "$1"; }
 
 # key_is_private FILE: no bit for group or others, which OpenSSH requires of a private key. Git
 # Bash's ssh does not check, and NTFS reports 0644 whatever the ACL says, so Windows skips this.
@@ -97,8 +115,38 @@ key_is_private() {
     [ $((8#$mode & 8#077)) -eq 0 ]
 }
 
+is_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && [ "$((10#$1))" -ge 1 ] && [ "$((10#$1))" -le 65535 ]; }
+
+is_ssh_user() { [[ $1 =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]]; }
+
+# is_host NAME: a host name or IPv4 address; IPv6 is refused, as scp would read its colons as the path.
+is_host() { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; }
+
+# is_toml_safe TEXT: TEXT can sit inside a TOML basic string without escaping.
+is_toml_safe() { [[ $1 != *[\"\\]* && $1 != *$'\n'* ]]; }
+
+# assert_frp_settings: the config values that reach the remote commands and frps.toml are plain.
+assert_frp_settings() {
+    is_port "$frp_port" || fail "FRP_SERVER_PORT in config.env must be a port from 1 to 65535, not '$frp_port'"
+    is_ssh_user "$ssh_user" ||
+        fail "FRP_SSH_USER in config.env must be letters, digits, '.', '_' or '-', not starting with '-', not '$ssh_user'"
+    is_host "$frp_server" || fail "FRP_SERVER_ADDR in config.env must be a host name or IPv4 address, not '$frp_server'"
+    is_toml_safe "$frp_token" || fail "FRP_TOKEN in config.env must not contain a double quote, a backslash or a line break"
+}
+
 # shellcheck disable=SC2029 # each remote command is built client-side on purpose, as the ps1's are
 remote() { ssh "${ssh_arguments[@]}" "$@" </dev/null; }
+
+# remote_step FAILURE COMMAND: runs COMMAND on the VPS, or fails with FAILURE and the way on.
+remote_step() {
+    local failure=$1
+    shift
+    remote "$@" >/dev/null 2>&1 || fail_on_vps "$failure" $?
+}
+
+fail_on_vps() {
+    fail "$1 (exit $2). Retry with './docker-compose.sh vps', or debug: ssh -i $ssh_key $ssh_user@$frp_server"
+}
 
 frps_listening() {
     local answer
@@ -107,49 +155,61 @@ frps_listening() {
 }
 
 # write_frps_config: the server config in a private temporary file, so the token reaches the VPS
-# through scp and never an argument list.
+# through scp and never an argument list. The EXIT trap removes it, an interrupt included.
 write_frps_config() {
+    trap remove_frps_config EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     frps_config=$( (umask 077 && mktemp "${TMPDIR:-/tmp}/games-frps.XXXXXX"))
     printf 'bindPort = %s\nauth.method = "token"\nauth.token = "%s"\n' "$frp_port" "$frp_token" >"$frps_config"
 }
 
 remove_frps_config() { [ -z "${frps_config:-}" ] || rm -f "$frps_config"; }
 
-# Provisions frps on the VPS over SSH if it isn't already running: installs
-# Docker, opens the firewall, writes the token config, and starts the container.
-# Idempotent - safe to call on every frp start.
+copy_frps_config() {
+    scp "${scp_arguments[@]}" -- "$frps_config" "$ssh_user@$frp_server:frp/frps.toml" </dev/null >/dev/null 2>&1 ||
+        fail_on_vps "Could not copy frps.toml to $frp_server; frps was not started" $?
+}
+
+# ensure_frps [required]: provisions frps on the VPS over SSH if it isn't already running: installs
+# Docker, opens the firewall, writes the token config, and starts the container. Idempotent - safe to
+# call on every frp start. A frps that does not come up fails only when required, as `vps` asks.
 ensure_frps() {
     [ -n "$frp_server" ] || fail "FRP_SERVER_ADDR not set in config.env"
+    assert_frp_settings
     [ -f "$ssh_key" ] || fail "SSH key not found: $ssh_key"
     key_is_private "$ssh_key" ||
         fail "SSH key $ssh_key is readable by others ($(key_mode "$ssh_key")), so ssh refuses it; run: chmod 600 $ssh_key"
-    ssh_arguments=(-i "$ssh_key" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 "$ssh_user@$frp_server")
-    local scp_arguments=(-i "$ssh_key" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20)
+    ssh_arguments=(-i "$ssh_key" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -- "$ssh_user@$frp_server")
+    scp_arguments=(-i "$ssh_key" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20)
 
     step "Checking frps on $frp_server ..."
     if frps_listening; then ok "frps already listening on :$frp_port."; return 0; fi
 
     step "  Installing Docker if missing..."
-    remote "command -v docker >/dev/null 2>&1 || (curl -fsSL https://get.docker.com | sudo sh)" >/dev/null 2>&1 || true
+    remote_step "Could not install Docker on $frp_server" \
+        "command -v docker >/dev/null 2>&1 || (curl -fsSL https://get.docker.com | sudo sh)"
 
     step "  Opening firewall ports..."
     # shellcheck disable=SC2016 # $p is expanded by the remote shell
-    remote 'for p in 7000 25565; do sudo iptables -C INPUT -p tcp --dport $p -j ACCEPT 2>/dev/null || sudo iptables -I INPUT 1 -p tcp --dport $p -j ACCEPT; done; for p in 5520 7777 7778 7779 7780 19132 27015; do sudo iptables -C INPUT -p udp --dport $p -j ACCEPT 2>/dev/null || sudo iptables -I INPUT 1 -p udp --dport $p -j ACCEPT; done; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y netfilter-persistent >/dev/null 2>&1; sudo netfilter-persistent save >/dev/null 2>&1' >/dev/null 2>&1 || true
+    remote_step "Could not open the firewall ports on $frp_server" \
+        'set -e; for p in 7000 25565; do sudo iptables -C INPUT -p tcp --dport $p -j ACCEPT 2>/dev/null || sudo iptables -I INPUT 1 -p tcp --dport $p -j ACCEPT; done; for p in 5520 7777 7778 7779 7780 19132 27015; do sudo iptables -C INPUT -p udp --dport $p -j ACCEPT 2>/dev/null || sudo iptables -I INPUT 1 -p udp --dport $p -j ACCEPT; done; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y netfilter-persistent >/dev/null 2>&1 || true; sudo netfilter-persistent save >/dev/null 2>&1 || true'
 
     step "  Writing frps config and starting frps..."
-    trap remove_frps_config EXIT
     write_frps_config
-    remote "mkdir -p ~/frp" >/dev/null 2>&1 || true
-    scp "${scp_arguments[@]}" "$frps_config" "$ssh_user@$frp_server:frp/frps.toml" </dev/null >/dev/null 2>&1 || true
+    remote_step "Could not create ~/frp on $frp_server; frps was not started" "mkdir -p ~/frp"
+    copy_frps_config
     remove_frps_config
     # shellcheck disable=SC2016 # $HOME is the remote user's
-    remote 'sudo docker rm -f frps >/dev/null 2>&1; sudo docker run -d --name frps --restart unless-stopped --network host -v $HOME/frp/frps.toml:/etc/frp/frps.toml '"$frps_image" >/dev/null 2>&1 || true
+    remote_step "Could not start frps on $frp_server" \
+        'sudo docker rm -f frps >/dev/null 2>&1; sudo docker run -d --name frps --restart unless-stopped --network host -v $HOME/frp/frps.toml:/etc/frp/frps.toml '"$frps_image"
 
     sleep 4
     if frps_listening; then
         ok "frps is up and listening on $frp_server:$frp_port."
     else
         err "frps not listening. Debug: ssh -i $ssh_key $ssh_user@$frp_server 'sudo docker logs frps'"
+        [ "${1:-}" != required ] || exit 1
     fi
 }
 
@@ -163,15 +223,36 @@ show_data_slots() {
     done
 }
 
+# split_data_source SOURCE: sets data_url and data_ref from owner/repo[@ref] or a git URL[@ref]. The
+# ref follows the last @ after a URL's user@, so git@host:owner/repo@ref keeps its user.
+split_data_source() {
+    local rest=$1 user=""
+    if [[ $rest =~ ^([A-Za-z][A-Za-z0-9+.-]*://[^/@]+@)(.*)$ || $rest =~ ^([^/@:]+@)([^/:]+:.*)$ ]]; then
+        user=${BASH_REMATCH[1]}
+        rest=${BASH_REMATCH[2]}
+    fi
+    data_ref=main
+    if [[ $rest == *@* ]]; then
+        data_ref=${rest##*@}
+        rest=${rest%@*}
+    fi
+    if [[ -z $data_ref || $data_ref == -* ]]; then
+        printf '\033[31m%s\033[0m\n' "A data ref must not be empty or start with '-': '$data_ref'" >&2
+        exit 1
+    fi
+    data_url=$user$rest
+    [[ $data_url == *://* || -n $user ]] || data_url="https://github.com/$data_url.git"
+}
+
 # set_data_source PATH SOURCE: SOURCE is owner/repo[@ref] or a git URL[@ref]; none means the template.
 set_data_source() {
     local path=$1 source=$2 url ref=main
     if [ -z "$source" ]; then
         url=$(data_slot_url "$path")
     else
-        url=${source%%@*}
-        [ "$url" = "$source" ] || ref=${source#*@}
-        [[ $url == *://* || $url == git@* ]] || url="https://github.com/$url.git"
+        split_data_source "$source"
+        url=$data_url
+        ref=$data_ref
     fi
     step "Pointing $path at $url @ $ref"
     [ -e "$path/.git" ] || git submodule update --init -- "$path" >/dev/null 2>&1 || true
@@ -276,6 +357,8 @@ cd "$here"
 mkdir -p mc_data
 
 import_config
+# The compose file has no `name:`, so a set variable, config.env's included, would rename the project.
+unset COMPOSE_PROJECT_NAME
 tunnel=$(lowercase "${TUNNEL:-playit}")
 export TUNNEL=$tunnel
 
@@ -291,7 +374,7 @@ case "$command" in
     help)    shift; no_options "$@"; usage ;;
     data)    shift; invoke_data "$@" ;;
     console) shift; enter_console "$@" ;;
-    vps)     shift; no_options "$@"; ensure_frps ;;
+    vps)     shift; no_options "$@"; ensure_frps required ;;
     down)    shift; invoke_down "$@" ;;
     logs)    shift; no_options "$@"; "${compose[@]}" --profile "*" logs -f ;;
     *)       invoke_create "$@" ;;

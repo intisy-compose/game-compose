@@ -20,7 +20,7 @@ cd game-compose
 cp config.env.example config.env      # set TUNNEL + provider credentials
 
 .\docker-compose.ps1                  # Windows (PowerShell 5.1); `help` lists every command
-./docker-compose.sh                   # Linux (bash 4.3 or newer, docker, git, ssh); the same commands
+./docker-compose.sh                   # Linux (bash 4.3+, docker, git, ssh); the same commands
 ```
 
 `--recursive` checks out the **public template** data for every slot, so the stack
@@ -30,7 +30,9 @@ start them as well. Attach to a server console with `console [name]`; `down` rem
 every container.
 
 On Windows the ps1 re-launches itself elevated and reserves Minecraft's port 25565
-from Hyper-V until `down`; Linux needs neither, so the sh does neither.
+from Hyper-V until `down`; Linux needs neither, so the sh does neither. Windows users
+keep the ps1: the sh also runs from Git Bash, but without that reservation Hyper-V
+can take the port at the next boot.
 
 ## Data repos (swappable)
 
@@ -48,8 +50,9 @@ repos and switch on the go:
 ```
 
 On Linux the same lines run as `./docker-compose.sh data ...`. Maintain as many data
-repos or branches as you like and point a slot at whichever you want to run. Worlds, saves and logs are gitignored in the data repos - commit
-configuration, not runtime state.
+repos or branches as you like and point a slot at whichever you want to run. Worlds,
+saves and logs are gitignored in the data repos - commit configuration, not runtime
+state. A ref follows the last `@`, so `git@host:owner/repo.git@winter` works too.
 
 ## Public exposure
 
@@ -57,9 +60,13 @@ configuration, not runtime state.
 SSH key into `vps/ssh-key` (gitignored) and set a matching `auth.token` in
 `vps/frps.toml` and `FRP_TOKEN` in `config.env`. On Linux the key must be readable
 by you alone (`chmod 600 vps/ssh-key`), as OpenSSH refuses any other; the sh checks
-that before it connects. The token reaches the VPS in a private temporary file
-copied with `scp`, never on a command line. `TUNNEL=playit` uses a
-[playit.gg](https://playit.gg/) agent instead (`PLAYIT_SECRET`).
+that before it connects. `vps` fails on any step that fails, and when frps does not
+come up; starting the games with `TUNNEL=frp` goes on in that last case. The config
+values that reach the VPS are checked first: a port from 1 to 65535, a plain user
+name, a host name or IPv4 address, and a token without `"`, `\` or a line break.
+The token reaches the VPS in a private temporary file copied with `scp`, never on a
+command line. `TUNNEL=playit` uses a [playit.gg](https://playit.gg/) agent instead
+(`PLAYIT_SECRET`).
 
 ## Tests
 
