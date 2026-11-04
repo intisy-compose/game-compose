@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Stands in for git: appends each call to $FAKE_DOCKER_DIR/calls as "git ...", reads a slot's default
+# URL from the stack's real .gitmodules, and answers rev-parse and submodule status.
+set -uo pipefail
+printf 'git %s\n' "$*" >>"${FAKE_DOCKER_DIR:?}/calls"
+case " $* " in
+    *" rev-parse "*) echo 0abc123 ;;
+    *" config -f .gitmodules "*) exec "${REAL_GIT:?}" "$@" ;;
+    *" submodule status "*) echo " 0abc1234 mc_data (heads/main)" ;;
+esac
+exit 0

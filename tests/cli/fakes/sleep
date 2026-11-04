@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stands in for sleep: notes "sleep SECONDS" in $FAKE_DOCKER_DIR/calls and waits no real time.
+printf 'sleep %s\n' "$*" >>"${FAKE_DOCKER_DIR:?}/calls"
+exit 0

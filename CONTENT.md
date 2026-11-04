@@ -14,16 +14,23 @@ provider with `TUNNEL=playit` (default) or `TUNNEL=frp` in `config.env`.
 
 Requires [Docker](https://docs.docker.com/get-docker/).
 
-```powershell
+```sh
 git clone --recursive https://github.com/intisy-compose/game-compose
 cd game-compose
 cp config.env.example config.env      # set TUNNEL + provider credentials
 
-.\docker-compose.ps1                  # the one CLI; `.\docker-compose.ps1 help` lists every command
+.\docker-compose.ps1                  # Windows (PowerShell 5.1); `help` lists every command
+./docker-compose.sh                   # Linux (bash 4.3 or newer, docker, git, ssh); the same commands
 ```
 
 `--recursive` checks out the **public template** data for every slot, so the stack
-runs immediately. Attach to a server console with `.\docker-compose.ps1 console [name]`.
+runs immediately. With no arguments the CLI creates every container stopped and
+starts only the tunnel; name games (`minecraft`, `hytale`, `ark-ase`, `ark-asa`) to
+start them as well. Attach to a server console with `console [name]`; `down` removes
+every container.
+
+On Windows the ps1 re-launches itself elevated and reserves Minecraft's port 25565
+from Hyper-V until `down`; Linux needs neither, so the sh does neither.
 
 ## Data repos (swappable)
 
@@ -40,13 +47,21 @@ repos and switch on the go:
 .\docker-compose.ps1 data use mc                                      # restore the public template
 ```
 
-Maintain as many data repos or branches as you like and point a slot at whichever
-you want to run. Worlds, saves and logs are gitignored in the data repos - commit
+On Linux the same lines run as `./docker-compose.sh data ...`. Maintain as many data
+repos or branches as you like and point a slot at whichever you want to run. Worlds, saves and logs are gitignored in the data repos - commit
 configuration, not runtime state.
 
 ## Public exposure
 
 `TUNNEL=frp` provisions an `frps` server on your VPS over SSH. Generate your own
 SSH key into `vps/ssh-key` (gitignored) and set a matching `auth.token` in
-`vps/frps.toml` and `FRP_TOKEN` in `config.env`. `TUNNEL=playit` uses a
+`vps/frps.toml` and `FRP_TOKEN` in `config.env`. On Linux the key must be readable
+by you alone (`chmod 600 vps/ssh-key`), as OpenSSH refuses any other; the sh checks
+that before it connects. The token reaches the VPS in a private temporary file
+copied with `scp`, never on a command line. `TUNNEL=playit` uses a
 [playit.gg](https://playit.gg/) agent instead (`PLAYIT_SECRET`).
+
+## Tests
+
+`tests/cli/run.sh` tests the Linux CLI against fakes of docker, ssh, scp, git and
+sleep, so no container starts and no VPS is contacted; CI runs it on every push.
