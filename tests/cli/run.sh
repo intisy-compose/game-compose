@@ -223,6 +223,22 @@ check "exits 0" status_is 0
 check "starts playit" called "^compose -f docker-compose.yml --profile playit up -d$"
 finish
 
+begin "config.env cannot set a protected, lowercase or readonly name, nor the project name"
+write_config TUNNEL=playit PATH=/nowhere LD_PRELOAD=/tmp/x.so DOCKER_HOST=tcp://elsewhere:2375 BASH_ENV=/tmp/x \
+    IFS=x ENV=/tmp/x tunnel=frp UID=0 COMPOSE_PROJECT_NAME=renamed PLAYIT_SECRET=playit-secret-value
+run_cli down
+check "down exits 0" status_is 0
+check "reaches compose down" called "^compose -f docker-compose.yml --profile \* down$"
+for name in PATH LD_PRELOAD DOCKER_HOST BASH_ENV IFS ENV; do
+    check "warns about $name" said "Warning: config.env sets $name, which is ignored."
+done
+check "warns about the readonly UID" said "Warning: config.env sets UID, which this shell cannot change; it is ignored."
+check "ignores a lowercase name without a word" not_said "tunnel"
+check "unsets the project name config.env set" [ "$(cat "$state/compose-project-name")" = unset ]
+run_cli
+check "the lowercase tunnel did not win" called "^compose -f docker-compose.yml --profile playit up -d$"
+finish
+
 begin "a failed create stops before anything starts"
 echo 1 >"$state/create-exit"
 run_cli
@@ -346,7 +362,7 @@ echo yes >"$state/frps-up"
 run_cli vps
 check "exits 0" status_is 0
 check "one check, over the key, as the configured user" calls_are \
-    "ssh -i $(stack_path)/vps/ssh-key -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 ubuntu@vps.example.org sudo ss -tln 2>/dev/null | grep -q ':7000 ' && echo UP"
+    "ssh -i $(stack_path)/vps/ssh-key -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -- ubuntu@vps.example.org sudo ss -tln 2>/dev/null | grep -q ':7000 ' && echo UP"
 check "says so" said "frps already listening on :7000."
 finish
 
@@ -356,9 +372,9 @@ echo after-run >"$state/frps-up"
 run_cli vps
 check "exits 0" status_is 0
 check "installs docker" called "^ssh .* command -v docker >/dev/null 2>&1 \|\| \(curl -fsSL https://get.docker.com \| sudo sh\)$"
-check "opens the firewall" called "^ssh .* for p in 7000 25565; do sudo iptables -C INPUT -p tcp --dport \\\$p -j ACCEPT"
+check "opens the firewall, failing on any rule" called "^ssh .* set -e; for p in 7000 25565; do sudo iptables -C INPUT -p tcp --dport \\\$p -j ACCEPT"
 check "makes the folder" called "^ssh .* mkdir -p ~/frp$"
-check "copies the config" called "^scp -i [^ ]+/vps/ssh-key -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 [^ ]+ ubuntu@vps.example.org:frp/frps.toml$"
+check "copies the config" called "^scp -i [^ ]+/vps/ssh-key -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -- [^ ]+ ubuntu@vps.example.org:frp/frps.toml$"
 check "runs the pinned frps" called "^ssh .* sudo docker rm -f frps >/dev/null 2>&1; sudo docker run -d --name frps --restart unless-stopped --network host -v \\\$HOME/frp/frps.toml:/etc/frp/frps.toml snowdreamtech/frps:0.69.1$"
 check "waits, then checks again" [ "$(tail -n 2 "$state/calls" | head -n 1)" = "sleep 4" ]
 check "the last call is the check" [ "$(tail -n 1 "$state/calls" | grep -c 'ss -tln')" -eq 1 ]
@@ -369,17 +385,151 @@ check "the temporary file is gone" [ -z "$(ls -A "$scratch/tmp" 2>/dev/null)" ]
 if on_linux; then check "the temporary file was private" [ "$(cat "$state/sent-frps.mode")" = 600 ]; fi
 finish
 
-begin "vps says how to debug a frps that does not come up, as the ps1 does"
+begin "vps fails when frps does not come up, and says how to debug it"
 write_frp_config
 write_config TUNNEL=frp FRP_SERVER_ADDR=vps.example.org FRP_SERVER_PORT=7100 FRP_TOKEN=frp-token-value \
     FRP_SSH_USER=admin FRP_SSH_KEY="$scratch/elsewhere-key"
 cp "$stack/vps/ssh-key" "$scratch/elsewhere-key"
 chmod 600 "$scratch/elsewhere-key"
 run_cli vps
-check "exits 0, as the ps1 does" status_is 0
-check "takes the absolute key and the port as given" called "^ssh -i $scratch/elsewhere-key .* admin@vps.example.org sudo ss -tln 2>/dev/null \| grep -q ':7100 ' && echo UP$"
+check "exits 1" status_is 1
+check "takes the absolute key and the port as given" called "^ssh -i $scratch/elsewhere-key .* -- admin@vps.example.org sudo ss -tln 2>/dev/null \| grep -q ':7100 ' && echo UP$"
 check "prints the debug line" said "frps not listening. Debug: ssh -i $scratch/elsewhere-key admin@vps.example.org 'sudo docker logs frps'"
 finish
+
+begin "the default with TUNNEL=frp goes on when frps does not come up"
+write_frp_config
+run_cli minecraft
+check "exits 0" status_is 0
+check "prints the debug line" said "frps not listening. Debug:"
+check "starts frp and the game" called "^compose -f docker-compose.yml --profile frp --profile minecraft up -d$"
+finish
+
+# temporary_file_is_gone: no frps config is left in the scratch TMPDIR.
+temporary_file_is_gone() { [ -z "$(ls -A "$scratch/tmp" 2>/dev/null)" ]; }
+
+begin "a failed copy stops vps before frps starts, and removes the temporary file"
+write_frp_config
+echo 1 >"$state/scp-exit"
+run_cli vps
+check "exits 1" status_is 1
+check "says so" said "Could not copy frps.toml to vps.example.org; frps was not started (exit 1)."
+check "says the way on" said "Retry with './docker-compose.sh vps'"
+check "starts no frps" not_called "docker run -d --name frps"
+check "the temporary file is gone" temporary_file_is_gone
+check "the copy was attempted" [ -f "$state/sent-frps.toml" ]
+finish
+
+begin "a failed default start with TUNNEL=frp stops before any container is created"
+write_frp_config
+echo 1 >"$state/scp-exit"
+run_cli
+check "exits 1" status_is 1
+check "creates nothing" not_called "^compose "
+check "the temporary file is gone" temporary_file_is_gone
+finish
+
+begin "a failed ssh step stops vps, and removes the temporary file"
+write_frp_config
+echo "mkdir -p ~/frp" >"$state/ssh-fail"
+run_cli vps
+check "exits 1" status_is 1
+check "says which step" said "Could not create ~/frp on vps.example.org; frps was not started (exit 255)."
+check "copies nothing" not_called "^scp "
+check "the temporary file is gone" temporary_file_is_gone
+check "the file had been written" called "mkdir -p ~/frp"
+finish
+
+for failing in "command -v docker:Could not install Docker on vps.example.org" \
+    "set -e; for p:Could not open the firewall ports on vps.example.org" \
+    "docker run -d --name frps:Could not start frps on vps.example.org"; do
+    begin "a failed ssh step '${failing%%:*}' stops vps"
+    write_frp_config
+    echo "${failing%%:*}" >"$state/ssh-fail"
+    run_cli vps
+    check "exits 1" status_is 1
+    check "says which step" said "${failing#*:} (exit 255)."
+    check "checks nothing after it" not_called "^sleep "
+    check "the temporary file is gone" temporary_file_is_gone
+    finish
+done
+
+for signal in INT TERM; do
+    begin "an interrupt ($signal) during the copy removes the temporary file"
+    write_frp_config
+    echo "$signal" >"$state/scp-signal"
+    run_cli vps
+    check "fails" [ "$status" -ne 0 ]
+    check "the file had been copied" [ -f "$state/sent-frps.toml" ]
+    check "the temporary file is gone" temporary_file_is_gone
+    check "starts no frps" not_called "docker run -d --name frps"
+    finish
+done
+
+# refuses_setting LINE MESSAGE: with config.env's frp settings and LINE added, vps exits 1 with
+# MESSAGE before any ssh.
+refuses_setting() {
+    write_frp_config
+    write_config TUNNEL=frp FRP_SERVER_ADDR=vps.example.org FRP_SERVER_PORT=7000 FRP_TOKEN=frp-token-value \
+        FRP_SSH_USER=ubuntu FRP_SSH_KEY=vps/ssh-key "$1"
+    run_cli vps
+    check "'$1' exits 1" status_is 1
+    check "'$1' says why" said "$2"
+    check "'$1' contacts nothing" no_calls
+}
+
+begin "vps refuses a port that is no port"
+for port in abc 0 65536 70000 "7000 -oProxyCommand=x" -1; do
+    refuses_setting "FRP_SERVER_PORT=$port" "FRP_SERVER_PORT in config.env must be a port from 1 to 65535"
+done
+finish
+
+begin "vps refuses a user that is no plain user name"
+for user in -oProxyCommand=x "a b" "root;id" 'me$x'; do
+    refuses_setting "FRP_SSH_USER=$user" "FRP_SSH_USER in config.env must be letters, digits"
+done
+finish
+
+begin "vps refuses a server that is no host name or IPv4 address"
+for server in -oProxyCommand=x "host;id" "host name" "ubuntu@host" "::1" "host:22"; do
+    refuses_setting "FRP_SERVER_ADDR=$server" "FRP_SERVER_ADDR in config.env must be a host name or IPv4 address"
+done
+finish
+
+begin "vps refuses a token that would break out of frps.toml"
+for token in 'a"b' 'a\b'; do
+    refuses_setting "FRP_TOKEN=$token" "FRP_TOKEN in config.env must not contain a double quote, a backslash or a line break"
+done
+check "names no token" not_said 'a"b'
+finish
+
+begin "vps accepts an IPv4 address, a dotted user and the edge ports"
+write_frp_config
+write_config TUNNEL=frp FRP_SERVER_ADDR=203.0.113.7 FRP_SERVER_PORT=65535 FRP_TOKEN=frp-token-value \
+    FRP_SSH_USER=deploy.user_1 FRP_SSH_KEY=vps/ssh-key
+echo yes >"$state/frps-up"
+run_cli vps
+check "exits 0" status_is 0
+check "connects as given" called "^ssh .* -- deploy.user_1@203.0.113.7 sudo ss -tln 2>/dev/null \| grep -q ':65535 '"
+finish
+
+begin "vps follows a symlinked private key"
+if on_linux; then
+    write_frp_config
+    mv "$stack/vps/ssh-key" "$scratch/real-key"
+    ln -s "$scratch/real-key" "$stack/vps/ssh-key"
+    echo yes >"$state/frps-up"
+    run_cli vps
+    check "exits 0" status_is 0
+    check "checks frps" said "frps already listening on :7000."
+    chmod 644 "$scratch/real-key"
+    run_cli vps
+    check "judges the target, not the link" status_is 1
+    check "with the target's mode" said "is readable by others (644)"
+    finish
+else
+    skip "NTFS reports every file as 0644, so Git Bash skips the key check"
+fi
 
 begin "vps takes no argument"
 run_cli vps now
@@ -478,6 +628,31 @@ mkdir -p "$stack/hytale_data/.git"
 run_cli data use hytale https://git.example.org/me/hytale.git
 check "exits 0" status_is 0
 check "keeps the URL" said "Pointing hytale_data at https://git.example.org/me/hytale.git @ main"
+finish
+
+begin "data use keeps the user of an scp-style URL and splits the ref at the last @"
+mkdir -p "$stack/mc_data/.git"
+run_cli data use mc git@github.com:me/mc-data.git@winter
+check "exits 0" status_is 0
+check "keeps git@ and takes the ref" said "Pointing mc_data at git@github.com:me/mc-data.git @ winter"
+check "fetches the ref" called "^git -C mc_data fetch -q origin winter$"
+run_cli data use mc git@github.com:me/mc-data.git
+check "without a ref, main" said "Pointing mc_data at git@github.com:me/mc-data.git @ main"
+run_cli data use mc deploy@git.example.org:games/mc.git@v2
+check "any user, not only git" said "Pointing mc_data at deploy@git.example.org:games/mc.git @ v2"
+run_cli data use mc https://me@git.example.org/games/mc.git@v3
+check "a URL's user too" said "Pointing mc_data at https://me@git.example.org/games/mc.git @ v3"
+run_cli data use mc me/mc-data@feature@2
+check "a shorthand's ref is after its last @" said "Pointing mc_data at https://github.com/me/mc-data@feature.git @ 2"
+finish
+
+begin "data use refuses a ref that is empty or an option"
+for source in me/mc-data@-oops me/mc-data@ git@github.com:me/mc.git@--upload-pack=x; do
+    run_cli data use mc "$source"
+    check "'$source' exits 1" status_is 1
+    check "'$source' says why" said "A data ref must not be empty or start with '-'"
+done
+check "touches no slot" no_calls
 finish
 
 begin "data use refuses an unknown slot, a missing one and extra arguments"
