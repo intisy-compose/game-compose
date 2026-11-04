@@ -144,7 +144,7 @@ function Ensure-Frps {
     & $sshExe @sshArgs "mkdir -p ~/frp" 2>&1 | Out-Null
     & $scpExe @scpArgs $tmpToml "${sshUser}@${frpServer}:frp/frps.toml" 2>&1 | Out-Null
     Remove-Item $tmpToml -Force -ErrorAction SilentlyContinue
-    & $sshExe @sshArgs 'sudo docker rm -f frps >/dev/null 2>&1; sudo docker run -d --name frps --restart unless-stopped --network host -v $HOME/frp/frps.toml:/etc/frp/frps.toml snowdreamtech/frps' 2>&1 | Out-Null
+    & $sshExe @sshArgs 'sudo docker rm -f frps >/dev/null 2>&1; sudo docker run -d --name frps --restart unless-stopped --network host -v $HOME/frp/frps.toml:/etc/frp/frps.toml snowdreamtech/frps:0.69.1' 2>&1 | Out-Null
 
     Start-Sleep -Seconds 4
     if ((& $sshExe @sshArgs "sudo ss -tln 2>/dev/null | grep -q ':$frpPort ' && echo UP" 2>$null) -match "UP") {
