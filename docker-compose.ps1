@@ -66,13 +66,35 @@ $usage = [ordered]@{
     "help"                               = "show this help"
 }
 
+# Split-DataSource: the URL and ref of owner/repo[@ref] or a git URL[@ref]. The ref follows the last
+# @ after a URL's user@, so git@host:owner/repo@ref keeps its user.
+function Split-DataSource([string]$Source) {
+    $user = ""
+    $rest = $Source
+    if ($Source -cmatch '^([A-Za-z][A-Za-z0-9+.-]*://[^/@]+@)(.*)$' -or $Source -cmatch '^([^/@:]+@)([^/:]+:.*)$') {
+        $user = $Matches[1]
+        $rest = $Matches[2]
+    }
+    $ref = "main"
+    $at = $rest.LastIndexOf("@")
+    if ($at -ge 0) {
+        $ref = $rest.Substring($at + 1)
+        $rest = $rest.Substring(0, $at)
+    }
+    if ($ref -eq "" -or $ref.StartsWith("-")) {
+        Write-Host "A data ref must not be empty or start with '-': '$ref'" -ForegroundColor Red
+        exit 1
+    }
+    $url = "$user$rest"
+    if ($url -notmatch "://" -and -not $user) { $url = "https://github.com/$url.git" }
+    return @{ Url = $url; Ref = $ref }
+}
+
 function Resolve-DataSource([string]$Path, [string]$Source) {
     if ([string]::IsNullOrEmpty($Source)) {
         return @{ Url = (git config -f .gitmodules "submodule.$Path.url"); Ref = "main" }
     }
-    $parts = $Source.Split("@", 2)
-    $url = if ($parts[0] -match "://|^git@") { $parts[0] } else { "https://github.com/$($parts[0]).git" }
-    return @{ Url = $url; Ref = $(if ($parts.Count -eq 2) { $parts[1] } else { "main" }) }
+    return Split-DataSource $Source
 }
 
 function Set-DataSource([string]$Path, [string]$Source) {
@@ -119,12 +141,47 @@ function Enter-Console([string]$Name) {
     docker attach $consoles[$Name.ToLower()]
 }
 
+function Stop-WithError([string]$Message) { Write-Host $Message -ForegroundColor Red; exit 1 }
+
+# The config values that reach the remote commands and frps.toml must be plain. IPv6 is refused, as
+# scp would read its colons as the path.
+function Assert-FrpSettings {
+    $port = 0
+    if ($frpPort -notmatch '^[0-9]{1,5}\z' -or -not [int]::TryParse($frpPort, [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
+        Stop-WithError "FRP_SERVER_PORT in config.env must be a port from 1 to 65535, not '$frpPort'"
+    }
+    if ($sshUser -cnotmatch '^[A-Za-z0-9._][A-Za-z0-9._-]*\z') {
+        Stop-WithError "FRP_SSH_USER in config.env must be letters, digits, '.', '_' or '-', not starting with '-', not '$sshUser'"
+    }
+    if ($frpServer -cnotmatch '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\z') {
+        Stop-WithError "FRP_SERVER_ADDR in config.env must be a host name or IPv4 address, not '$frpServer'"
+    }
+    if ($frpToken -match '["\\\r\n]') {
+        Stop-WithError "FRP_TOKEN in config.env must not contain a double quote, a backslash or a line break"
+    }
+}
+
+function Stop-OnVps([string]$Failure, [int]$ExitCode) {
+    Stop-WithError "$Failure (exit $ExitCode). Retry with '.\docker-compose.ps1 vps', or debug: ssh -i $sshKey $sshUser@$frpServer"
+}
+
+function Invoke-RemoteStep([string]$Failure, [string]$Command) {
+    & $sshExe @sshArgs $Command 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { Stop-OnVps $Failure $LASTEXITCODE }
+}
+
+function Test-FrpsListening {
+    return [bool]((& $sshExe @sshArgs "sudo ss -tln 2>/dev/null | grep -q ':$frpPort ' && echo UP" 2>$null) -match "UP")
+}
+
 # Provisions frps on the VPS over SSH if it isn't already running: installs
 # Docker, opens the firewall, writes the token config, and starts the container.
-# Idempotent - safe to call on every frp start.
-function Ensure-Frps {
-    if (-not $frpServer) { Write-Host "FRP_SERVER_ADDR not set in config.env" -ForegroundColor Red; exit 1 }
-    if (-not (Test-Path $sshKey)) { Write-Host "SSH key not found: $sshKey" -ForegroundColor Red; exit 1 }
+# Idempotent - safe to call on every frp start. A frps that does not come up
+# fails only with -Required, as `vps` asks.
+function Ensure-Frps([switch]$Required) {
+    if (-not $frpServer) { Stop-WithError "FRP_SERVER_ADDR not set in config.env" }
+    Assert-FrpSettings
+    if (-not (Test-Path $sshKey)) { Stop-WithError "SSH key not found: $sshKey" }
     # Git's ssh tolerates the key's file permissions; Windows' ssh.exe rejects
     # them on this drive. Prefer Git's, fall back to whatever ssh is on PATH.
     $sshExe = "ssh"; $scpExe = "scp"
@@ -134,35 +191,38 @@ function Ensure-Frps {
         if (Test-Path "$bin\ssh.exe") { $sshExe = "$bin\ssh.exe" }
         if (Test-Path "$bin\scp.exe") { $scpExe = "$bin\scp.exe" }
     }
-    $sshArgs = @("-i", $sshKey, "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=20", "$sshUser@$frpServer")
-    $scpArgs = @("-i", $sshKey, "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=20")
+    $sshArgs = @("-i", $sshKey, "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=20", "--", "$sshUser@$frpServer")
+    $scpArgs = @("-i", $sshKey, "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=20", "--")
 
     Write-Step "Checking frps on $frpServer ..."
-    if ((& $sshExe @sshArgs "sudo ss -tln 2>/dev/null | grep -q ':$frpPort ' && echo UP" 2>$null) -match "UP") {
-        Write-OK "frps already listening on :$frpPort."; return
-    }
+    if (Test-FrpsListening) { Write-OK "frps already listening on :$frpPort."; return }
 
     Write-Step "  Installing Docker if missing..."
-    & $sshExe @sshArgs "command -v docker >/dev/null 2>&1 || (curl -fsSL https://get.docker.com | sudo sh)" 2>&1 | Out-Null
+    Invoke-RemoteStep "Could not install Docker on $frpServer" "command -v docker >/dev/null 2>&1 || (curl -fsSL https://get.docker.com | sudo sh)"
 
     Write-Step "  Opening firewall ports..."
     # No quotes in the remote command: PowerShell mangles embedded double-quotes
     # when passing to ssh.exe, which silently breaks the loop.
-    & $sshExe @sshArgs 'for p in 7000 25565; do sudo iptables -C INPUT -p tcp --dport $p -j ACCEPT 2>/dev/null || sudo iptables -I INPUT 1 -p tcp --dport $p -j ACCEPT; done; for p in 5520 7777 7778 7779 7780 19132 27015; do sudo iptables -C INPUT -p udp --dport $p -j ACCEPT 2>/dev/null || sudo iptables -I INPUT 1 -p udp --dport $p -j ACCEPT; done; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y netfilter-persistent >/dev/null 2>&1; sudo netfilter-persistent save >/dev/null 2>&1' 2>&1 | Out-Null
+    Invoke-RemoteStep "Could not open the firewall ports on $frpServer" 'set -e; for p in 7000 25565; do sudo iptables -C INPUT -p tcp --dport $p -j ACCEPT 2>/dev/null || sudo iptables -I INPUT 1 -p tcp --dport $p -j ACCEPT; done; for p in 5520 7777 7778 7779 7780 19132 27015; do sudo iptables -C INPUT -p udp --dport $p -j ACCEPT 2>/dev/null || sudo iptables -I INPUT 1 -p udp --dport $p -j ACCEPT; done; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y netfilter-persistent >/dev/null 2>&1 || true; sudo netfilter-persistent save >/dev/null 2>&1 || true'
 
     Write-Step "  Writing frps config and starting frps..."
     $tmpToml = Join-Path $env:TEMP "games-frps.toml"
-    [System.IO.File]::WriteAllText($tmpToml, "bindPort = $frpPort`nauth.method = `"token`"`nauth.token = `"$frpToken`"`n", (New-Object System.Text.UTF8Encoding($false)))
-    & $sshExe @sshArgs "mkdir -p ~/frp" 2>&1 | Out-Null
-    & $scpExe @scpArgs $tmpToml "${sshUser}@${frpServer}:frp/frps.toml" 2>&1 | Out-Null
-    Remove-Item $tmpToml -Force -ErrorAction SilentlyContinue
-    & $sshExe @sshArgs 'sudo docker rm -f frps >/dev/null 2>&1; sudo docker run -d --name frps --restart unless-stopped --network host -v $HOME/frp/frps.toml:/etc/frp/frps.toml snowdreamtech/frps:0.69.1' 2>&1 | Out-Null
+    try {
+        [System.IO.File]::WriteAllText($tmpToml, "bindPort = $frpPort`nauth.method = `"token`"`nauth.token = `"$frpToken`"`n", (New-Object System.Text.UTF8Encoding($false)))
+        Invoke-RemoteStep "Could not create ~/frp on $frpServer; frps was not started" "mkdir -p ~/frp"
+        & $scpExe @scpArgs $tmpToml "${sshUser}@${frpServer}:frp/frps.toml" 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { Stop-OnVps "Could not copy frps.toml to $frpServer; frps was not started" $LASTEXITCODE }
+    } finally {
+        Remove-Item $tmpToml -Force -ErrorAction SilentlyContinue
+    }
+    Invoke-RemoteStep "Could not start frps on $frpServer" 'sudo docker rm -f frps >/dev/null 2>&1; sudo docker run -d --name frps --restart unless-stopped --network host -v $HOME/frp/frps.toml:/etc/frp/frps.toml snowdreamtech/frps:0.69.1'
 
     Start-Sleep -Seconds 4
-    if ((& $sshExe @sshArgs "sudo ss -tln 2>/dev/null | grep -q ':$frpPort ' && echo UP" 2>$null) -match "UP") {
+    if (Test-FrpsListening) {
         Write-OK "frps is up and listening on ${frpServer}:$frpPort."
     } else {
         Write-Host "frps not listening. Debug: ssh -i $sshKey $sshUser@$frpServer 'sudo docker logs frps'" -ForegroundColor Red
+        if ($Required) { exit 1 }
     }
 }
 
@@ -190,7 +250,7 @@ switch ($action) {
     "help"    { Show-Usage; break }
     "data"    { Invoke-Data $rest; break }
     "console" { Enter-Console $(if ($rest) { $rest[0] } else { "" }); break }
-    "vps"  { Ensure-Frps; break }
+    "vps"  { Ensure-Frps -Required; break }
     "down" {
         Assert-Admin -ArgLine "down"
         Write-Step "Stopping everything..."
