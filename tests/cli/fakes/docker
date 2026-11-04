@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Stands in for docker: appends each call to $FAKE_DOCKER_DIR/calls, with a compose call's -f file
+# named without its folder, and keeps the stack's containers in $FAKE_DOCKER_DIR/containers as
+# "<container> created|running" lines, read from the services and profiles of the compose file the
+# call names, so a test can see what a command left behind. <verb>-exit in the state folder sets a
+# compose verb's exit code (default 0).
+set -uo pipefail
+state=${FAKE_DOCKER_DIR:?names the state folder of the fake}
+containers="$state/containers"
+touch "$containers"
+
+printf '%s\n' "${COMPOSE_PROJECT_NAME-unset}" >"$state/compose-project-name"
+printf '%s\n' "${PLAYIT_SECRET-unset}" >"$state/playit-secret"
+printf '%s\n' "${TUNNEL-unset}" >"$state/tunnel"
+
+# services FILE: "<service> <container> <profile>" for each service of the compose FILE.
+services() {
+    tr -d '\r' <"$1" | awk '
+        /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { service = $1; sub(/:$/, "", service); container = ""; next }
+        service != "" && /^    container_name:/ { container = $2 }
+        service != "" && /^    profiles:/ {
+            profile = $0; sub(/.*\["/, "", profile); sub(/"\].*/, "", profile)
+            print service, container, profile
+        }'
+}
+
+# set_container NAME STATE: STATE is created, running or removed; created never stops a running one.
+set_container() {
+    local name=$1 wanted=$2 current
+    current=$(awk -v name="$name" '$1 == name { print $2 }' "$containers")
+    grep -v "^$name " "$containers" >"$containers.new"
+    case "$wanted" in
+        created) echo "$name ${current:-created}" >>"$containers.new" ;;
+        running) echo "$name running" >>"$containers.new" ;;
+    esac
+    mv "$containers.new" "$containers"
+}
+
+compose_call() {
+    local file="" profiles=() verb="" container profile wanted
+    local arguments=(compose)
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -f) if [ -n "$verb" ]; then arguments+=(-f); shift; else file=$2; arguments+=(-f "${2##*/}"); shift 2; fi ;;
+            --profile) profiles+=("$2"); arguments+=(--profile "$2"); shift 2 ;;
+            *) [ -n "$verb" ] || verb=$1; arguments+=("$1"); shift ;;
+        esac
+    done
+    printf '%s\n' "${arguments[*]}" >>"$state/calls"
+    case "$verb" in
+        create) wanted=created ;;
+        up) wanted=running ;;
+        down) wanted=removed ;;
+        *) wanted="" ;;
+    esac
+    if [ -n "$wanted" ] && [ -n "$file" ]; then
+        while read -r _ container profile; do
+            if printf '%s\n' ${profiles[@]+"${profiles[@]}"} | grep -qxF -e "$profile" -e '*'; then
+                set_container "$container" "$wanted"
+            fi
+        done < <(services "$file")
+    fi
+    return "$(cat "$state/$verb-exit" 2>/dev/null || echo 0)"
+}
+
+if [ "${1:-}" = compose ]; then
+    shift
+    compose_call "$@"
+    exit
+fi
+printf '%s\n' "$*" >>"$state/calls"
+exit 0
