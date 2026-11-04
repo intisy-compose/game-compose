@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Stands in for ssh: appends "ssh ARGUMENTS" to $FAKE_DOCKER_DIR/calls and answers the port check
 # with UP while frps-up in the state folder says yes. frps-up says no by default; `after-run` turns
-# into yes once the remote `docker run` of frps has been sent.
+# into yes once the remote `docker run` of frps has been sent. A remote command that holds the text
+# in ssh-fail exits 255, as a lost connection does.
 set -uo pipefail
 state=${FAKE_DOCKER_DIR:?}
 printf 'ssh %s\n' "$*" >>"$state/calls"
 remote_command=${!#}
+failing=$(cat "$state/ssh-fail" 2>/dev/null || true)
+if [ -n "$failing" ] && [[ $remote_command == *"$failing"* ]]; then exit 255; fi
 frps_up=$(cat "$state/frps-up" 2>/dev/null || echo no)
 case "$remote_command" in
     *"docker run -d --name frps"*) [ "$frps_up" != after-run ] || echo yes >"$state/frps-up" ;;
