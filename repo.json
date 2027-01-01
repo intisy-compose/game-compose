@@ -1,0 +1,14 @@
+{
+  "format": 4,
+  "name": "game-compose",
+  "description": "Docker stack for self-hosting Minecraft, Hytale and ARK servers behind one tunnel, with swappable per-server data repos",
+  "topics": [
+    "ark-survival-ascended",
+    "ark-survival-evolved",
+    "docker-compose",
+    "game-server",
+    "hytale",
+    "minecraft",
+    "self-hosted"
+  ]
+}
