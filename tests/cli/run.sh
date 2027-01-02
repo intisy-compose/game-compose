@@ -78,6 +78,7 @@ check() {
     fi
 }
 
+template_of() { "$REAL_GIT" config -f "$repository/.gitmodules" "submodule.$1.url"; }
 status_is() { [ "$status" -eq "$1" ]; }
 said() { grep -qF -- "$1" <<<"$output"; }
 not_said() { ! said "$1"; }
@@ -582,10 +583,10 @@ finish
 begin "data and data list show the four slots and their templates"
 run_cli data
 check "exits 0" status_is 0
-check "mc" said "mc        mc_data        https://github.com/intisy-compose/mc-server-data-template.git"
-check "hytale" said "hytale    hytale_data    https://github.com/intisy-compose/hytale-server-data-template.git"
-check "ark-ase" said "ark-ase   ark_ase_data   https://github.com/intisy-compose/ark-ase-server-data-template.git"
-check "ark-asa" said "ark-asa   ark_asa_data   https://github.com/intisy-compose/ark-asa-server-data-template.git"
+check "mc" said "mc        mc_data        $(template_of mc_data)"
+check "hytale" said "hytale    hytale_data    $(template_of hytale_data)"
+check "ark-ase" said "ark-ase   ark_ase_data   $(template_of ark_ase_data)"
+check "ark-asa" said "ark-asa   ark_asa_data   $(template_of ark_asa_data)"
 default_output=$output
 run_cli data LIST
 check "list is the same" [ "$output" = "$default_output" ]
@@ -603,12 +604,12 @@ finish
 
 begin "data use points a slot at owner/repo@ref"
 mkdir -p "$stack/mc_data/.git"
-run_cli data use MC intisy-compose/mc-server-data@winter
+run_cli data use MC someone/mc-server-data@winter
 check "exits 0" status_is 0
-check "says where" said "Pointing mc_data at https://github.com/intisy-compose/mc-server-data.git @ winter"
+check "says where" said "Pointing mc_data at https://github.com/someone/mc-server-data.git @ winter"
 check "points the slot" calls_are \
-    "git config submodule.mc_data.url https://github.com/intisy-compose/mc-server-data.git" \
-    "git -C mc_data remote set-url origin https://github.com/intisy-compose/mc-server-data.git" \
+    "git config submodule.mc_data.url https://github.com/someone/mc-server-data.git" \
+    "git -C mc_data remote set-url origin https://github.com/someone/mc-server-data.git" \
     "git -C mc_data fetch -q origin winter" \
     "git -C mc_data checkout -q FETCH_HEAD" \
     "git -C mc_data rev-parse --short HEAD"
@@ -620,7 +621,7 @@ begin "data use without a source goes back to the public template on main"
 run_cli data use ark-asa
 check "exits 0" status_is 0
 check "initialises the missing submodule" called "^git submodule update --init -- ark_asa_data$"
-check "the template" said "Pointing ark_asa_data at https://github.com/intisy-compose/ark-asa-server-data-template.git @ main"
+check "the template" said "Pointing ark_asa_data at $(template_of ark_asa_data) @ main"
 finish
 
 begin "data use takes a git URL as it is"
